@@ -9,9 +9,13 @@ Dependencies
 
 Compile and install
 -------------------
-The current build status is: [![Build Status](https://travis-ci.org/hpc/libcircle.png?branch=master)](https://travis-ci.org/hpc/libcircle)
+The current build status is: [![build](https://github.com/hpc/libcircle/actions/workflows/build.yml/badge.svg)](https://github.com/hpc/libcircle/actions/workflows/build.yml)
+
+When building from a git clone, generate the build system first with
+`./autogen.sh`; release tarballs already ship a `configure` script.
 
 ```
+./autogen.sh
 ./configure
 make all check
 sudo make install
