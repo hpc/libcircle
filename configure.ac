@@ -1,4 +1,4 @@
-AC_INIT([LibCircle],[0.3.0],[github-hpc@lanl.gov],[libcircle],[http://github.com/hpc/libcircle])
+AC_INIT([LibCircle],[0.3.1],[github-hpc@lanl.gov],[libcircle],[http://github.com/hpc/libcircle])
 
 # Keep artifacts in directories as much as possible.
 AC_CONFIG_AUX_DIR(auxdir)
@@ -60,7 +60,7 @@ AC_SUBST([LIBCIRCLE_SO_VERSION], [3:2:1])
 # - PATCH version when you make backwards compatible bug fixes.
 # Additional labels for pre-release and build metadata are available as
 # extensions to the MAJOR.MINOR.PATCH format.
-AC_SUBST([LIBCIRCLE_API_VERSION], [0.3.0])
+AC_SUBST([LIBCIRCLE_API_VERSION], [0.3.1])
 
 # Check for MPI
 LX_FIND_MPI
