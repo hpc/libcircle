@@ -1098,7 +1098,8 @@ CIRCLE_get_next_proc(CIRCLE_state_st* st)
 /* Record a non-blocking send so that we can free its buffer once the
  * send has completed.  Takes ownership of buf, which may be NULL for
  * messages that carry no payload. */
-static void CIRCLE_worksend_track(CIRCLE_state_st* st, MPI_Request req, void* buf)
+static void CIRCLE_worksend_track(CIRCLE_state_st* st, MPI_Request req,
+                                  void* buf, size_t bytes)
 {
     /* grow our arrays if we've run out of room */
     if(st->send_count == st->send_capacity) {
@@ -1108,8 +1109,10 @@ static void CIRCLE_worksend_track(CIRCLE_state_st* st, MPI_Request req, void* bu
                                 (size_t)capacity * sizeof(MPI_Request));
         void** bufs = (void**) realloc(st->send_bufs,
                                 (size_t)capacity * sizeof(void*));
+        size_t* sizes = (size_t*) realloc(st->send_sizes,
+                                (size_t)capacity * sizeof(size_t));
 
-        if(reqs == NULL || bufs == NULL) {
+        if(reqs == NULL || bufs == NULL || sizes == NULL) {
             LOG(CIRCLE_LOG_FATAL, "Failed to allocate memory to track sends.");
             MPI_Abort(st->comm, LIBCIRCLE_MPI_ERROR);
             return;
@@ -1117,12 +1120,23 @@ static void CIRCLE_worksend_track(CIRCLE_state_st* st, MPI_Request req, void* bu
 
         st->send_reqs     = reqs;
         st->send_bufs     = bufs;
+        st->send_sizes    = sizes;
         st->send_capacity = capacity;
     }
 
-    st->send_reqs[st->send_count] = req;
-    st->send_bufs[st->send_count] = buf;
+    st->send_reqs[st->send_count]  = req;
+    st->send_bufs[st->send_count]  = buf;
+    st->send_sizes[st->send_count] = bytes;
     st->send_count++;
+
+    /* a transfer copies the items out of the queue, so what is in flight
+     * is live memory on top of the queue itself; record its high water
+     * mark for CIRCLE_INSTRUMENT */
+    st->send_bytes += bytes;
+
+    if(st->send_bytes > st->instr_sendbuf_max) {
+        st->instr_sendbuf_max = st->send_bytes;
+    }
 
     return;
 }
@@ -1148,11 +1162,13 @@ void CIRCLE_worksend_check(CIRCLE_state_st* st)
 
         /* send completed, so it's safe to release its buffer */
         CIRCLE_free(&st->send_bufs[i]);
+        st->send_bytes -= st->send_sizes[i];
 
         /* fill this slot with the last entry in the list */
         st->send_count--;
-        st->send_reqs[i] = st->send_reqs[st->send_count];
-        st->send_bufs[i] = st->send_bufs[st->send_count];
+        st->send_reqs[i]  = st->send_reqs[st->send_count];
+        st->send_bufs[i]  = st->send_bufs[st->send_count];
+        st->send_sizes[i] = st->send_sizes[st->send_count];
     }
 
     return;
@@ -1187,6 +1203,7 @@ void CIRCLE_worksend_wait(CIRCLE_state_st* st)
         }
 
         st->send_count = 0;
+        st->send_bytes = 0;
     }
 
     return;
@@ -1205,9 +1222,11 @@ void CIRCLE_worksend_free(CIRCLE_state_st* st)
 
     CIRCLE_free(&st->send_reqs);
     CIRCLE_free(&st->send_bufs);
+    CIRCLE_free(&st->send_sizes);
 
     st->send_count    = 0;
     st->send_capacity = 0;
+    st->send_bytes    = 0;
 
     return;
 }
@@ -1347,11 +1366,21 @@ static int32_t CIRCLE_work_receive(
     /* we now have count items in our queue */
     qp->count = count;
 
+    /* instrumentation: record work we received from another rank */
+    if(st->instr_enabled) {
+        st->instr_recv_items += (uint64_t) count;
+        st->instr_recv_evt++;
+    }
+
     /* set head of queue to point just past end of last element string */
     uintptr_t elem_offset = qp->strings[count - 1];
     const char* elem_str = qp->base + elem_offset;
     size_t elem_len = strlen(elem_str) + 1;
     qp->head = elem_offset + elem_len;
+
+    /* receiving fills the queue in place rather than pushing, so record
+     * the high water mark here too */
+    CIRCLE_internal_queue_mark(qp);
 
     /* log number of items we received */
     LOG(CIRCLE_LOG_DBG, "Received %d items from %d", count, source);
@@ -1361,7 +1390,7 @@ static int32_t CIRCLE_work_receive(
     MPI_Request req;
     MPI_Isend(NULL, 0, MPI_BYTE, source,
               CIRCLE_TAG_WORK_RECEIPT, comm, &req);
-    CIRCLE_worksend_track(st, req, NULL);
+    CIRCLE_worksend_track(st, req, NULL, 0);
 
     return 0;
 }
@@ -1491,10 +1520,17 @@ void CIRCLE_send_no_work(CIRCLE_state_st* st, int dest)
     no_work[0] = (CIRCLE_ABORT_FLAG) ? PAYLOAD_ABORT : 0;
     no_work[1] = 0;
 
+    /* instrumentation: a peer asked us for work and we had none to give.
+     * Compared against instr_req_recv this is how often this rank was a
+     * dead end for the ranks trying to steal from it. */
+    if(st->instr_enabled) {
+        st->instr_nowork_sent++;
+    }
+
     MPI_Request req;
     MPI_Isend(no_work, 1, MPI_INT, dest,
               CIRCLE_TAG_WORK_REPLY, st->comm, &req);
-    CIRCLE_worksend_track(st, req, no_work);
+    CIRCLE_worksend_track(st, req, no_work, 2 * sizeof(int));
 }
 
 /**
@@ -1597,12 +1633,12 @@ static int CIRCLE_send_work(CIRCLE_internal_queue_t* qp, CIRCLE_state_st* st, \
     /* send item count, total bytes, and offsets of each item */
     MPI_Isend(offsets, numoffsets, MPI_INT, dest,
               CIRCLE_TAG_WORK_REPLY, comm, &req);
-    CIRCLE_worksend_track(st, req, offsets);
+    CIRCLE_worksend_track(st, req, offsets, (size_t)numoffsets * sizeof(int));
 
     /* send data */
     MPI_Isend(buf, bytes, MPI_CHAR, dest,
               CIRCLE_TAG_WORK_REPLY, comm, &req);
-    CIRCLE_worksend_track(st, req, buf);
+    CIRCLE_worksend_track(st, req, buf, (size_t)bytes);
 
     LOG(CIRCLE_LOG_DBG,
         "Sent %d of %d items to %d.", (int) count, qp->count, dest);
@@ -1612,6 +1648,15 @@ static int CIRCLE_send_work(CIRCLE_internal_queue_t* qp, CIRCLE_state_st* st, \
 
     /* track number of outstanding messages that transfer work */
     st->work_outstanding++;
+
+    /* instrumentation: record work we handed off to another rank */
+    if(st->instr_enabled) {
+        st->instr_shared_items += (uint64_t) count;
+        st->instr_shared_evt++;
+        if((uint64_t) count > st->instr_shared_max) {
+            st->instr_shared_max = (uint64_t) count;
+        }
+    }
 
     return 0;
 }
@@ -1748,6 +1793,11 @@ void CIRCLE_workreq_check(CIRCLE_internal_queue_t* qp, CIRCLE_state_st* st, int 
         LOG(CIRCLE_LOG_DBG, "Received work request from %d", rank);
         requestors[rcount] = rank;
         rcount++;
+
+        /* instrumentation: demand other ranks placed on us */
+        if(st->instr_enabled) {
+            st->instr_req_recv++;
+        }
     }
 
     /* If we didn't receive any work request, no need to continue */
@@ -1764,6 +1814,13 @@ void CIRCLE_workreq_check(CIRCLE_internal_queue_t* qp, CIRCLE_state_st* st, int 
     if(send_backlog) {
         LOG(CIRCLE_LOG_DBG,
             "Deferring work transfer, %d sends outstanding.", st->send_count);
+
+        /* instrumentation: this rank had work and requestors for it, and
+         * refused anyway to keep its send buffers bounded.  A job that
+         * looks starved while one rank holds a deep queue shows up here */
+        if(st->instr_enabled) {
+            st->instr_backlog_defer++;
+        }
     }
 
     /* send work to requestors */
