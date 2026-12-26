@@ -37,6 +37,107 @@ To build an RPM, use the following instructions:
 1. ```rpmbuild -ta libcircle-<version>.tar.gz```
 2. ```rpm --install <the appropriate RPM files>```
 
+Instrumentation
+---------------
+libcircle can report what each rank is doing and what it is holding, which is
+how a job that collapsed onto one rank or ran a node out of memory gets
+diagnosed after the fact.  Two sinks are available and either one can be used
+on its own; both are off unless their environment variable is set, and when
+neither is set none of the counters behind them are maintained.
+
+### A log line per rank
+
+```
+CIRCLE_INSTRUMENT=<seconds>
+```
+
+Writes a `[CIRCLEINSTR]` line to stdout from every rank every `<seconds>`,
+and one more marked `FINAL` as the rank leaves the work loop.  Take the
+maximum over the FINAL lines of all ranks for a job's peak.
+
+### Prometheus metrics per rank
+
+```
+CIRCLE_METRICS_DIR=<directory>
+```
+
+Writes `<directory>/circle_<jobid>_<host>_r<rank>_i<n>.prom` in the Prometheus
+text exposition format, normally into the directory node_exporter's textfile
+collector reads.  Each rank rewrites its own file in place, so a scrape always
+finds that rank's current state, and a rank that dies leaves its last write
+behind -- which is what lets a rank the kernel killed still say how much memory
+it was holding when it died.  Writes go to a dotfile and are renamed into
+place, so the collector never sees a half-written file.  What happens to the
+file when a rank finishes is below.
+
+```
+CIRCLE_METRICS_INTERVAL=<seconds>   # default: CIRCLE_INSTRUMENT's interval, else 60
+CIRCLE_METRICS_JOB=<tag>            # default: $SLURM_JOB_ID, else the pid
+```
+
+`CIRCLE_METRICS_INTERVAL=0` writes only the final sample.  The job tag keeps
+one run's files, and one run's series, apart from the next: two jobs sharing a
+node would otherwise write the same path, and since the collector unions the
+directory, an overlap would be a duplicate label set and would fail the whole
+node's scrape.  Every sample carries `rank`, `host`, `jobid` and `invocation`
+labels, the last of which separates the passes of a program that runs libcircle
+more than once.
+
+Metrics are named `circle_*` and cover the queue (items, slots, pool bytes in
+use, bytes allocated, and the reallocations that got it there), work transfer
+(items and transfers shared and received, bytes in flight, sends outstanding,
+transfers refused to keep those bytes bounded), demand in both directions
+(requests sent and received, no-work replies sent and received), where the
+rank's time went (seconds in the process callback, seconds starved, loop
+iterations) and what the whole process costs (resident size, heap, and the
+mmap'd part of it).  Lifetime peaks are reported alongside the instantaneous
+values, since `max_over_time()` can only see the samples it was given and a
+rank can die between two of them.
+
+The `delta`, `rate` and `cbfrac` fields of the log line are deliberately
+absent: `rate()` over the counters recomputes all three, and a pre-averaged
+value would disagree with it at the edges of an interval.
+
+```
+CIRCLE_METRICS_KEEP=<0|1>           # default: 0, remove the file on a clean exit
+```
+
+A rank that finishes cleanly removes its own file.  Nothing downstream would
+do it instead: the textfile collector re-reads the directory on every scrape
+and re-exports what it finds with the time of that scrape, not the time the
+file was written, so a leftover file does not fade out -- a finished rank's
+queue depth is reported as the current queue depth indefinitely.  Deleting
+costs nothing already scraped, since Prometheus keeps those samples under its
+own retention and the file is only the surface they were read from.
+
+A rank that *failed* keeps its file, which is the point of the asymmetry: once
+a job is over, a file still present means something went wrong with the rank
+that wrote it.  Which thing went wrong is readable from the file --
+`circle_rank_error` is 1 for a rank that died through libcircle's MPI error
+handler, while a rank the kernel killed outright could write nothing more and
+is left with `circle_rank_active` still 1 and a `circle_sample_timestamp_seconds`
+that stopped advancing.  That second bucket holds more than one cause -- an OOM
+kill, any other signal, and the few failure paths that call `exit()` directly
+all land in it.  Shortening `CIRCLE_METRICS_INTERVAL` is what narrows
+how much the second case loses.
+
+`CIRCLE_METRICS_KEEP=1` keeps the file after a clean exit too, for a consumer
+that is not node_exporter: one that reads the directory once, or archives it,
+and does its own cleanup.  `CIRCLE_METRICS_INTERVAL=0` implies it, since a
+final-only run that deleted its only sample would leave nothing at all.
+
+Still worth planning for: one `rank` label per rank means one series per rank
+per metric, which is fine for Prometheus to store but a lot to put on one
+graph.  Aggregate with `max by (jobid)` or `topk` rather than plotting every
+rank.  And since a failed rank's file is deliberately left behind, a cluster
+that fails jobs repeatedly still wants something sweeping the directory
+eventually -- just as a backstop now, not as the mechanism.
+
+`tests/metrics_test.sh` covers the lifecycle: that the files appear while the
+ranks are working, that a clean exit leaves the directory empty with no
+temporary files, that `CIRCLE_METRICS_KEEP=1` and `CIRCLE_METRICS_INTERVAL=0`
+retain them, and that an unwritable directory does not fail the run.
+
 Developer API Information
 -------------------------
 The basic program flow when using libcircle is the following:

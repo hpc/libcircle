@@ -84,6 +84,8 @@ typedef struct CIRCLE_state_st {
     int send_capacity;      /* allocated length of arrays below */
     MPI_Request* send_reqs; /* request for each outstanding send */
     void** send_bufs;       /* buffer backing each outstanding send, may be NULL */
+    size_t* send_sizes;     /* bytes of the buffer backing each outstanding send */
+    size_t send_bytes;      /* bytes currently held by outstanding send buffers */
 
     /* tree used for collective operations */
     CIRCLE_tree_state_st tree;   /* parent and children of tree */
@@ -116,8 +118,43 @@ typedef struct CIRCLE_state_st {
 
     /* profiling counters */
     int32_t local_objects_processed; /* number of locally completed work items */
-    uint32_t local_work_requested;   /* number of times a process asked us for work */
-    uint32_t local_no_work_received; /* number of times a process asked us for work */
+    uint32_t local_work_requested;   /* number of work requests we have sent to others */
+    uint32_t local_no_work_received; /* number of "no work" replies we have received */
+
+    /* work-distribution instrumentation.  Two independent sinks ask for it:
+     * the human-readable CIRCLEINSTR line on stdout (CIRCLE_INSTRUMENT=<secs>)
+     * and the Prometheus textfile (CIRCLE_METRICS_DIR=<path>).  instr_enabled
+     * is the single gate on the accounting itself: when it is 0 nothing is
+     * timed and no counter below is maintained. */
+    int      instr_enabled;      /* 1 if either sink wants the counters */
+    int      instr_stdout;       /* 1 if the CIRCLEINSTR line is wanted */
+    int      instr_interval;     /* stdout sample interval in seconds */
+    double   instr_last;         /* MPI_Wtime of last emitted stdout sample */
+    double   instr_t_in_cb;      /* seconds in process callback this interval */
+    double   instr_cb_total;     /* lifetime seconds in process callback; never
+                                  * reset, so Prometheus can rate() it */
+    int32_t  instr_proc_last;    /* local_objects_processed at last sample */
+    double   instr_now;          /* MPI_Wtime at the top of this loop iteration */
+    uint64_t instr_loops;        /* work loop iterations; with the two times
+                                  * above this separates working from spinning */
+    double   instr_idle_total;   /* lifetime seconds in iterations with nothing
+                                  * to process, i.e. starved waiting for work */
+    uint64_t instr_shared_items; /* total work items handed to other ranks */
+    uint64_t instr_shared_evt;   /* number of transfers we sent (count > 0) */
+    uint64_t instr_shared_max;   /* largest single transfer we sent */
+    uint64_t instr_recv_items;   /* total work items received from other ranks */
+    uint64_t instr_recv_evt;     /* number of transfers we received (count > 0) */
+    uint64_t instr_req_recv;     /* work requests peers sent us */
+    uint64_t instr_nowork_sent;  /* "no work" replies we sent back */
+    uint64_t instr_backlog_defer;/* times we turned requestors away because we
+                                  * already had too many sends in flight */
+    size_t   instr_sendbuf_max;  /* most bytes held at once by in-flight sends */
+
+    /* Prometheus textfile output, enabled by CIRCLE_METRICS_DIR */
+    int      metrics_enabled;    /* 1 if a .prom file is being written */
+    int      metrics_interval;   /* seconds between writes; 0 means final only */
+    int      metrics_keep;       /* 1 to leave the file behind on a clean exit */
+    double   metrics_last;       /* MPI_Wtime of last .prom write */
 } CIRCLE_state_st;
 
 /* given the rank of the calling process, the number of ranks in the job,

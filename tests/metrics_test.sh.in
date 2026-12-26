@@ -1,0 +1,242 @@
+#!/bin/sh
+#
+# Check the lifecycle of the Prometheus textfiles that CIRCLE_METRICS_DIR
+# asks for: every rank writes one while it works, and a rank that finishes
+# cleanly removes its own again.  The removal is the part that matters most
+# to get wrong quietly, since node_exporter's textfile collector has no
+# expiry and would go on exporting a finished job as a running one.
+#
+# Three runs:
+#   1. default    -- a file appears during the run and is gone afterwards
+#   2. KEEP=1     -- the file survives, one per rank, marked inactive
+#   3. INTERVAL=0 -- only the final sample, which implies keeping it
+#
+# Exits 77 (automake SKIP) when there is nothing to run with.
+
+MPIRUN="@MPIRUN@"
+RANKS="${LIBCIRCLE_TEST_RANKS:-4}"
+TIMEOUT="${LIBCIRCLE_TEST_TIMEOUT:-120}"
+PROG="./check_metrics"
+
+if [ ! -x "$PROG" ]; then
+    echo "SKIP: $PROG was not built"
+    exit 77
+fi
+
+if [ -z "$MPIRUN" ] || [ "$MPIRUN" = "none" ] || ! command -v "$MPIRUN" >/dev/null 2>&1; then
+    echo "SKIP: no MPI launcher available"
+    exit 77
+fi
+
+# We may ask for more ranks than the machine has cores.  Open MPI 4 and 5
+# spell this differently; both are harmless to the other, and to MPICH.
+OMPI_MCA_rmaps_base_oversubscribe=1
+PRTE_MCA_rmaps_default_mapping_policy=:oversubscribe
+export OMPI_MCA_rmaps_base_oversubscribe PRTE_MCA_rmaps_default_mapping_policy
+
+# Running as root in a container needs this for Open MPI.
+if [ "$(id -u)" = "0" ]; then
+    OMPI_ALLOW_RUN_AS_ROOT=1
+    OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
+    export OMPI_ALLOW_RUN_AS_ROOT OMPI_ALLOW_RUN_AS_ROOT_CONFIRM
+fi
+
+WORK="${TMPDIR:-/tmp}/libcircle-metrics-test.$$"
+SNAP="$WORK/snapshot.prom"
+rm -rf "$WORK"
+mkdir -p "$WORK" || { echo "FAIL: cannot create $WORK"; exit 1; }
+
+cleanup() {
+    rm -rf "$WORK"
+}
+trap cleanup EXIT HUP INT TERM
+
+# Count the *.prom files in a directory without a glob that matches nothing
+# turning into a literal.
+count_prom() {
+    n=0
+    for f in "$1"/*.prom; do
+        [ -f "$f" ] && n=$((n + 1))
+    done
+    echo "$n"
+}
+
+run_job() {
+    # $1 = metrics dir; remaining environment comes from the caller
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -s KILL "$TIMEOUT" "$MPIRUN" -n "$RANKS" "$PROG"
+    else
+        "$MPIRUN" -n "$RANKS" "$PROG"
+    fi
+}
+
+fail() {
+    echo "FAIL: $*"
+    exit 1
+}
+
+############################################################################
+echo "== 1. default: written during the run, removed after it =="
+
+DIR1="$WORK/default"
+mkdir -p "$DIR1"
+
+CIRCLE_METRICS_DIR="$DIR1" CIRCLE_METRICS_INTERVAL=1 CIRCLE_METRICS_JOB=metricstest \
+    run_job "$DIR1" &
+job=$!
+
+# Watch for a file while the job is still alive.  The first sample is
+# written when the rank starts, so this should be satisfied immediately;
+# polling rather than sleeping keeps the test quick when it is.
+seen=0
+while kill -0 "$job" 2>/dev/null; do
+    if [ "$(count_prom "$DIR1")" -gt 0 ]; then
+        seen=1
+        for f in "$DIR1"/*.prom; do
+            [ -f "$f" ] && { cp "$f" "$SNAP"; break; }
+        done
+        break
+    fi
+    sleep 1
+done
+
+wait "$job"
+rc=$?
+
+if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    fail "job did not finish within ${TIMEOUT}s"
+fi
+
+[ "$rc" -eq 77 ] && { echo "SKIP: job skipped itself"; exit 77; }
+[ "$rc" -eq 0 ] || fail "job exited $rc"
+
+[ "$seen" -eq 1 ] || fail "no .prom file ever appeared in $DIR1 during the run"
+echo "ok: a .prom file was present while the job ran"
+
+left=$(count_prom "$DIR1")
+[ "$left" -eq 0 ] || {
+    echo "    files still present:"
+    ls -l "$DIR1"
+    fail "$left .prom file(s) left behind after a clean exit"
+}
+echo "ok: the directory is empty after a clean exit"
+
+# No temporary files either: writes go to a dotfile and are renamed, and a
+# successful write must not leave the dotfile around.
+tmpleft=$(ls -A "$DIR1" 2>/dev/null | wc -l | tr -d ' ')
+[ "$tmpleft" -eq 0 ] || {
+    ls -lA "$DIR1"
+    fail "$tmpleft file(s) of any kind left behind in $DIR1"
+}
+echo "ok: no temporary files left behind"
+
+############################################################################
+echo "== 2. the snapshot taken mid-run is well formed =="
+
+[ -s "$SNAP" ] || fail "snapshot is empty"
+
+# Every sample line must carry the labels that keep one rank's series apart
+# from another's; the collector unions the directory, and a duplicate
+# metric+label pair fails the whole node's scrape.
+bad=$(grep -v '^#' "$SNAP" | grep -v '^[[:space:]]*$' | grep -cv 'rank="') || bad=0
+[ "$bad" -eq 0 ] || {
+    grep -v '^#' "$SNAP" | grep -v 'rank="' | head
+    fail "$bad sample line(s) without a rank label"
+}
+
+# Every sample must have had its HELP and TYPE declared.
+samples=$(grep -c '^circle_' "$SNAP")
+helps=$(grep -c '^# HELP circle_' "$SNAP")
+types=$(grep -c '^# TYPE circle_' "$SNAP")
+[ "$samples" -gt 0 ] || fail "no circle_ samples in the snapshot"
+[ "$samples" -eq "$helps" ] || fail "$samples samples but $helps HELP lines"
+[ "$samples" -eq "$types" ] || fail "$samples samples but $types TYPE lines"
+echo "ok: $samples samples, each with HELP, TYPE and a rank label"
+
+# The metrics this feature exists for, named explicitly so that dropping
+# one is a test failure rather than a silently emptier dashboard.
+for m in circle_queue_items \
+         circle_queue_alloc_bytes \
+         circle_queue_alloc_bytes_max \
+         circle_queue_pool_used_bytes \
+         circle_queue_pushes_total \
+         circle_sendbuf_bytes \
+         circle_items_processed_total \
+         circle_callback_seconds_total \
+         circle_idle_seconds_total \
+         circle_rank_active; do
+    grep -q "^$m{" "$SNAP" || fail "metric $m is missing from the output"
+done
+echo "ok: the queue, memory and work metrics are all present"
+
+# A running rank must say so.
+grep -q '^circle_rank_active{[^}]*} 1$' "$SNAP" \
+    || fail "circle_rank_active was not 1 in a sample taken mid-run"
+echo "ok: circle_rank_active is 1 mid-run"
+
+############################################################################
+echo "== 3. CIRCLE_METRICS_KEEP=1: the file survives a clean exit =="
+
+DIR2="$WORK/keep"
+mkdir -p "$DIR2"
+
+CIRCLE_METRICS_DIR="$DIR2" CIRCLE_METRICS_INTERVAL=1 CIRCLE_METRICS_KEEP=1 \
+    CIRCLE_METRICS_JOB=metricstest run_job "$DIR2" || fail "KEEP=1 job failed"
+
+kept=$(count_prom "$DIR2")
+[ "$kept" -gt 0 ] || fail "CIRCLE_METRICS_KEEP=1 left no files"
+echo "ok: $kept file(s) kept (ran with $RANKS ranks)"
+
+# Each kept file is a rank that left the work loop, so none may claim to
+# still be active, and none may claim to have failed.
+if grep -h '^circle_rank_active{' "$DIR2"/*.prom | grep -qv '} 0$'; then
+    grep -h '^circle_rank_active{' "$DIR2"/*.prom
+    fail "a kept file still reports circle_rank_active=1 after a clean exit"
+fi
+
+if grep -h '^circle_rank_error{' "$DIR2"/*.prom | grep -qv '} 0$'; then
+    grep -h '^circle_rank_error{' "$DIR2"/*.prom
+    fail "a kept file reports circle_rank_error=1 after a clean exit"
+fi
+echo "ok: every kept file reports an inactive, non-failed rank"
+
+# One file per rank, and no two files claiming the same rank, which is what
+# a duplicate label set in the collector's union would look like.
+dupes=$(grep -h '^circle_rank_active{' "$DIR2"/*.prom | sort | uniq -d | wc -l | tr -d ' ')
+[ "$dupes" -eq 0 ] || fail "two files report the same rank label"
+echo "ok: no duplicate rank labels across files"
+
+############################################################################
+echo "== 4. CIRCLE_METRICS_INTERVAL=0: final sample only, implicitly kept =="
+
+DIR3="$WORK/final"
+mkdir -p "$DIR3"
+
+CIRCLE_METRICS_DIR="$DIR3" CIRCLE_METRICS_INTERVAL=0 CIRCLE_METRICS_JOB=metricstest \
+    run_job "$DIR3" || fail "INTERVAL=0 job failed"
+
+final=$(count_prom "$DIR3")
+[ "$final" -gt 0 ] || fail "INTERVAL=0 produced no file; a final-only run that
+      deletes its only sample would leave nothing at all"
+echo "ok: $final file(s) from a final-only run"
+
+############################################################################
+echo "== 5. an unwritable directory does not take the job down =="
+
+DIR4="$WORK/readonly"
+mkdir -p "$DIR4"
+chmod 555 "$DIR4"
+
+if [ "$(id -u)" = "0" ]; then
+    echo "skip: running as root, an unwritable directory is still writable"
+else
+    CIRCLE_METRICS_DIR="$DIR4" CIRCLE_METRICS_INTERVAL=1 run_job "$DIR4" \
+        || fail "an unwritable metrics directory failed the job; telemetry
+      must not be able to kill a run"
+    echo "ok: the job completed with an unwritable metrics directory"
+fi
+
+chmod 755 "$DIR4"
+
+echo "PASS"
+exit 0
